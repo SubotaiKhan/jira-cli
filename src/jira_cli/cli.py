@@ -1,12 +1,13 @@
 import argparse
+import base64
 import json
 import os
+import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import quote
-
-import requests
-from requests.auth import HTTPBasicAuth
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, urlencode
+from urllib.request import Request, urlopen
 
 
 def _config_path() -> Path:
@@ -57,66 +58,124 @@ def _adf_doc(text: str) -> Dict[str, Any]:
     return {"type": "doc", "version": 1, "content": paragraphs}
 
 
-def _request(method: str, path: str, creds: Dict[str, str], **kwargs: Any) -> Any:
+def _request_url(path: str, creds: Dict[str, str], params: Optional[Dict[str, Any]] = None) -> str:
     url = creds["site"].rstrip("/") + path
-    auth = HTTPBasicAuth(creds["email"], creds["token"])
-    headers = kwargs.pop("headers", {})
+    if params:
+        query = urlencode(params, doseq=True)
+        if query:
+            url += ("&" if "?" in url else "?") + query
+    return url
+
+
+def _auth_header(creds: Dict[str, str]) -> str:
+    token = f"{creds['email']}:{creds['token']}".encode("utf-8")
+    return "Basic " + base64.b64encode(token).decode("ascii")
+
+
+def _decode_response_body(body: bytes) -> Any:
+    if not body:
+        return None
+    text = body.decode("utf-8", errors="replace")
+    try:
+        return json.loads(text)
+    except Exception:
+        return text
+
+
+def _raise_http_error(status_code: int, body: bytes) -> None:
+    payload = _decode_response_body(body)
+    if isinstance(payload, (dict, list)):
+        msg = json.dumps(payload, indent=2)
+    elif payload is None:
+        msg = ""
+    else:
+        msg = str(payload)
+    raise SystemExit(f"HTTP {status_code} from Jira:\n{msg}")
+
+
+def _http_send(
+    method: str,
+    url: str,
+    creds: Dict[str, str],
+    headers: Optional[Dict[str, str]] = None,
+    data: Optional[bytes] = None,
+) -> bytes:
+    req_headers = dict(headers or {})
+    req_headers["Authorization"] = _auth_header(creds)
+    req = Request(url=url, data=data, headers=req_headers, method=method)
+    try:
+        with urlopen(req) as resp:
+            return resp.read()
+    except HTTPError as exc:
+        _raise_http_error(exc.code, exc.read())
+    except URLError as exc:
+        raise SystemExit(f"Network error calling Jira: {exc.reason}") from exc
+    return b""
+
+
+def _request(method: str, path: str, creds: Dict[str, str], **kwargs: Any) -> Any:
+    params = kwargs.pop("params", None)
+    headers = dict(kwargs.pop("headers", {}))
+    data = kwargs.pop("data", None)
+    if isinstance(data, str):
+        data = data.encode("utf-8")
+    elif data is not None and not isinstance(data, (bytes, bytearray)):
+        raise SystemExit("Unsupported request body type.")
+    url = _request_url(path, creds, params=params)
     headers.setdefault("Accept", "application/json")
     if method in {"POST", "PUT"}:
         headers.setdefault("Content-Type", "application/json")
-    resp = requests.request(method, url, auth=auth, headers=headers, **kwargs)
-    if resp.status_code >= 400:
-        msg = resp.text
-        try:
-            msg = json.dumps(resp.json(), indent=2)
-        except Exception:
-            pass
-        raise SystemExit(f"HTTP {resp.status_code} from Jira:\n{msg}")
-    if resp.content:
-        try:
-            return resp.json()
-        except Exception:
-            return resp.text
-    return None
+    if kwargs:
+        raise SystemExit(f"Unsupported request options: {', '.join(sorted(kwargs.keys()))}")
+    body = _http_send(method, url, creds, headers=headers, data=bytes(data) if data else None)
+    return _decode_response_body(body)
 
 
 def _request_multipart(
     path: str, creds: Dict[str, str], files: List[Tuple[str, Tuple[str, Any]]]
 ) -> Any:
-    url = creds["site"].rstrip("/") + path
-    auth = HTTPBasicAuth(creds["email"], creds["token"])
-    headers = {"Accept": "application/json", "X-Atlassian-Token": "no-check"}
-    resp = requests.post(url, auth=auth, headers=headers, files=files)
-    if resp.status_code >= 400:
-        msg = resp.text
-        try:
-            msg = json.dumps(resp.json(), indent=2)
-        except Exception:
-            pass
-        raise SystemExit(f"HTTP {resp.status_code} from Jira:\n{msg}")
-    if resp.content:
-        try:
-            return resp.json()
-        except Exception:
-            return resp.text
-    return None
+    url = _request_url(path, creds)
+    boundary = f"jira-cli-{uuid.uuid4().hex}"
+    body_parts: List[bytes] = []
+    for field_name, file_data in files:
+        filename, file_handle = file_data
+        content = file_handle.read()
+        body_parts.extend(
+            [
+                f"--{boundary}\r\n".encode("utf-8"),
+                (
+                    f'Content-Disposition: form-data; name="{field_name}"; '
+                    f'filename="{filename}"\r\n'
+                ).encode("utf-8"),
+                b"Content-Type: application/octet-stream\r\n\r\n",
+                content,
+                b"\r\n",
+            ]
+        )
+    body_parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+    headers = {
+        "Accept": "application/json",
+        "X-Atlassian-Token": "no-check",
+        "Content-Type": f"multipart/form-data; boundary={boundary}",
+    }
+    payload = b"".join(body_parts)
+    body = _http_send("POST", url, creds, headers=headers, data=payload)
+    return _decode_response_body(body)
 
 
 def _request_stream(
     path: str, creds: Dict[str, str], params: Optional[Dict[str, Any]] = None
-) -> requests.Response:
-    url = creds["site"].rstrip("/") + path
-    auth = HTTPBasicAuth(creds["email"], creds["token"])
-    headers = {"Accept": "*/*"}
-    resp = requests.get(url, auth=auth, headers=headers, params=params, stream=True)
-    if resp.status_code >= 400:
-        msg = resp.text
-        try:
-            msg = json.dumps(resp.json(), indent=2)
-        except Exception:
-            pass
-        raise SystemExit(f"HTTP {resp.status_code} from Jira:\n{msg}")
-    return resp
+) -> Any:
+    url = _request_url(path, creds, params=params)
+    headers = {"Accept": "*/*", "Authorization": _auth_header(creds)}
+    req = Request(url=url, headers=headers, method="GET")
+    try:
+        return urlopen(req)
+    except HTTPError as exc:
+        _raise_http_error(exc.code, exc.read())
+    except URLError as exc:
+        raise SystemExit(f"Network error calling Jira: {exc.reason}") from exc
+    raise SystemExit("Failed to open response stream.")
 
 
 def _select_avatar_url(avatar_urls: Any) -> str:
@@ -341,10 +400,12 @@ def cmd_issue_attachment_get(args: argparse.Namespace) -> None:
     if output.exists() and output.is_dir():
         raise SystemExit(f"Output path is a directory: {output}")
     output.parent.mkdir(parents=True, exist_ok=True)
-    resp = _request_stream(f"/rest/api/3/attachment/content/{args.id}", cfg)
-    with output.open("wb") as handle:
-        for chunk in resp.iter_content(chunk_size=1024 * 128):
-            if chunk:
+    with _request_stream(f"/rest/api/3/attachment/content/{args.id}", cfg) as resp:
+        with output.open("wb") as handle:
+            while True:
+                chunk = resp.read(1024 * 128)
+                if not chunk:
+                    break
                 handle.write(chunk)
     if args.json:
         print(json.dumps({"id": args.id, "saved": True, "path": str(output)}, indent=2))
